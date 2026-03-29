@@ -1,0 +1,5 @@
+.Renviron
+api_cache/
+
+gocems_api.log
+.Rhistory
