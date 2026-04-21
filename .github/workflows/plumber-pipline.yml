@@ -1,0 +1,462 @@
+# ============================================================
+#  CI Pipeline — R Plumber API / Docker
+#  Semantic versioning  •  SAST  •  DAST  •  Image scanning
+# ============================================================
+#
+#  Branch strategy:
+#    main  →  Production  (release tags  e.g. v1.2.0)
+#
+#  Trigger behaviour:
+#    push to main             → checks + Production build
+#    pull_request to main     → checks ONLY  (gate before merge)
+#    workflow_dispatch        → manual run
+#
+#  Required Secrets (Settings → Secrets and variables → Actions):
+#    DOCKER_USERNAME  – Docker Hub personal username
+#    DOCKER_PASSWORD  – Docker Hub access token
+#
+#  Runtime secrets (set on the deployment host — NOT needed here):
+#    API_TOCKEN       – upstream echt.seelive.io API token
+#    TOCKEN           – upstream echt.seelive.io body-auth token
+#
+#  Notes on adaptations from the frontend pipeline:
+#    • CodeQL removed — does not support R.
+#    • Snyk removed — does not support CRAN packages.
+#      Container risk is covered by Trivy + Grype post-build.
+#    • ESLint/tsc replaced with lintr + R syntax parse.
+#    • pnpm audit replaced with oysteR (Sonatype OSS Index for CRAN).
+#    • Only main branch; no develop / UAT tier.
+# ============================================================
+
+name: CI Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  IMAGE_NAME: echtdev/ocemscharts
+  R_VERSION: "4.4.1"
+  PLUMBER_FILE: "gocems_advanced.R"
+  APP_PORT: "10000"
+
+
+# ─────────────────────────────────────────────────────────────
+# JOB 1 · Semantic Versioning
+# ─────────────────────────────────────────────────────────────
+jobs:
+  semantic-version:
+    name: "📦 Semantic Version"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    outputs:
+      new_tag:   ${{ steps.tag.outputs.new_tag }}
+      old_tag:   ${{ steps.tag.outputs.previous_tag }}
+      changelog: ${{ steps.tag.outputs.changelog }}
+    steps:
+      - name: Checkout (full history for tag detection)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump version and push tag
+        id: tag
+        uses: mathieudutour/github-tag-action@v6.2
+        with:
+          github_token:         ${{ secrets.GITHUB_TOKEN }}
+          default_bump:         patch
+          release_branches:     main
+          custom_release_rules: "release:major,feat:minor,fix:patch,perf:patch,refactor:patch"
+
+      - name: Print version
+        run: |
+          echo "Previous tag : ${{ steps.tag.outputs.previous_tag }}"
+          echo "New tag      : ${{ steps.tag.outputs.new_tag }}"
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 2 · Code Quality (lintr + R syntax parse)
+  # ─────────────────────────────────────────────────────────────
+  code-quality:
+    name: "🔍 Code Quality"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ env.R_VERSION }}
+          use-public-rspm: true
+
+      - name: Cache R packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/R
+          key: ${{ runner.os }}-r-lintr-${{ env.R_VERSION }}
+
+      - name: Install lintr
+        run: R -e 'install.packages("lintr")'
+
+      - name: R syntax parse (fail-fast)
+        run: |
+          echo "Parsing all .R files for syntax errors…"
+          for f in $(find . -name "*.R" -not -path "./.git/*"); do
+            R -e "parse('$f'); cat('OK: $f\n')" || exit 1
+          done
+
+      - name: Lint project
+        run: |
+          R -e 'res <- lintr::lint_dir(".", pattern = "\\.R$"); \
+                if (length(res) > 0) { print(res) }; \
+                cat(sprintf("Found %d lint issues.\n", length(res)))'
+        continue-on-error: true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 3 · SAST — Semgrep
+  # Generic + secrets + dockerfile rulesets.
+  # Semgrep has no first-class R analyzer, but generic rules still
+  # catch hard-coded credentials, unsafe eval patterns, etc.
+  # ─────────────────────────────────────────────────────────────
+  semgrep:
+    name: "🔐 SAST — Semgrep"
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        run: |
+          semgrep \
+            --config "p/secrets"     \
+            --config "p/dockerfile"  \
+            --config "p/ci"          \
+            --config "p/owasp-top-ten" \
+            --sarif --output semgrep.sarif \
+            --error
+        continue-on-error: true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 4 · Secret Scanning — TruffleHog
+  # ─────────────────────────────────────────────────────────────
+  secret-scan:
+    name: "🔑 Secret Scan — TruffleHog"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: TruffleHog OSS — scan for secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          extra_args: --since-commit HEAD~50 --only-verified --fail
+        continue-on-error: true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 5 · Dependency Scan — oysteR (CRAN → OSS Index)
+  # ─────────────────────────────────────────────────────────────
+  dependency-scan:
+    name: "📋 Dependency Scan — oysteR"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ env.R_VERSION }}
+          use-public-rspm: true
+
+      - name: Install project R packages + oysteR
+        run: |
+          R -e 'install.packages(c( \
+            "plumber", "httr", "jsonlite", "data.table", \
+            "openair", "memoise", "cachem", "oysteR" \
+          ))'
+
+      - name: Audit installed packages via OSS Index
+        run: |
+          R -e 'library(oysteR); \
+                pkgs <- audit_installed_r_pkgs(); \
+                vulns <- get_vulnerabilities(pkgs); \
+                print(vulns); \
+                cat(sprintf("Packages with vulnerabilities: %d\n", nrow(vulns)))'
+        continue-on-error: true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 6 · SonarCloud
+  # Automatic Analysis via the SonarCloud GitHub app.
+  # NOTE: R is NOT a first-class SonarCloud language.
+  # Coverage is limited to Docker, YAML, Markdown, shell scripts.
+  # Consider leaving this repo unlinked from SonarCloud if R analysis
+  # is what you care about.
+  # ─────────────────────────────────────────────────────────────
+  sonarcloud:
+    name: "📊 SonarCloud (Automatic — skipped in pipeline)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: SonarCloud runs automatically via GitHub app
+        run: |
+          echo "SonarCloud Automatic Analysis is enabled (if the repo is linked)."
+          echo "⚠️  R is not a first-class SonarCloud language —"
+          echo "    expect coverage on Docker/YAML/Markdown only."
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 7 · Build Docker Image
+  #
+  #   main push → Prod image tagged e.g. v1.2.0
+  #   SKIPPED on pull_request events
+  #
+  #   Image is pushed directly to Docker Hub — no tarball artifact.
+  #   full_image job output passes the reference to downstream jobs.
+  # ─────────────────────────────────────────────────────────────
+  build:
+    name: "🐳 Build — Production"
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'push' &&
+      needs.semantic-version.result == 'success'
+    needs:
+      - semantic-version
+      - code-quality
+      - semgrep
+      - secret-scan
+      - dependency-scan
+    outputs:
+      version:    ${{ needs.semantic-version.outputs.new_tag }}
+      full_image: ${{ steps.tags.outputs.full_image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Resolve image tags
+        id: tags
+        run: |
+          VERSION="${{ needs.semantic-version.outputs.new_tag }}"
+          echo "tags=${{ env.IMAGE_NAME }}:${VERSION}" >> $GITHUB_OUTPUT
+          echo "full_image=${{ env.IMAGE_NAME }}:${VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Build and push image to Docker Hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+          provenance: false
+          sbom:       false
+
+      - name: Print pushed image reference
+        run: echo "Image pushed → ${{ steps.tags.outputs.full_image }}"
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 8 · Image Scan — Trivy
+  # ─────────────────────────────────────────────────────────────
+  trivy-scan:
+    name: "🔎 Image Scan — Trivy"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    needs: build
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Pull image from Docker Hub
+        run: docker pull ${{ needs.build.outputs.full_image }}
+
+      - name: Trivy scan — JSON report (log only)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref:      "${{ needs.build.outputs.full_image }}"
+          format:         json
+          output:         trivy-results.json
+          severity:       "CRITICAL,HIGH,MEDIUM"
+          ignore-unfixed: false
+        continue-on-error: true
+
+      - name: Trivy scan — table (human readable log)
+        uses: aquasecurity/trivy-action@master
+        if: always()
+        with:
+          image-ref:      "${{ needs.build.outputs.full_image }}"
+          format:         table
+          severity:       "CRITICAL,HIGH,MEDIUM"
+          exit-code:      "0"
+          ignore-unfixed: true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 9 · Image Scan — Grype
+  # ─────────────────────────────────────────────────────────────
+  grype-scan:
+    name: "🔎 Image Scan — Grype"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    needs: build
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Pull image from Docker Hub
+        run: docker pull ${{ needs.build.outputs.full_image }}
+
+      - name: Scan with Grype
+        uses: anchore/scan-action@v3
+        id: grype
+        with:
+          image:           "${{ needs.build.outputs.full_image }}"
+          fail-build:      false
+          severity-cutoff: high
+          output-format:   json
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 10 · DAST — OWASP ZAP
+  # Plumber listens on $APP_PORT (10000).
+  # Dummy tokens are injected so the server starts — endpoints that
+  # hit upstream will 500, which is fine: ZAP baseline checks HTTP-
+  # level security (headers, TLS, misconfigurations), not business
+  # logic.
+  # ─────────────────────────────────────────────────────────────
+  dast:
+    name: "🌐 DAST — OWASP ZAP"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Pull and start plumber container
+        run: |
+          docker pull ${{ needs.build.outputs.full_image }}
+          docker run -d \
+            --name app \
+            -p ${{ env.APP_PORT }}:${{ env.APP_PORT }} \
+            -e PORT=${{ env.APP_PORT }} \
+            -e API_TOCKEN=dast-dummy \
+            -e TOCKEN=dast-dummy \
+            ${{ needs.build.outputs.full_image }}
+          echo "Waiting for plumber to be ready (up to 120s)…"
+          timeout 120 bash -c '
+            until curl -sf "http://localhost:${{ env.APP_PORT }}/clear_cache" > /dev/null; do
+              sleep 3
+            done
+          '
+          echo "Plumber is up."
+
+      - name: ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target:              "http://localhost:${{ env.APP_PORT }}"
+          fail_action:         false
+          allow_issue_writing: true
+          cmd_options:         "-a -j"
+
+      - name: Dump container logs on failure
+        if: always()
+        run: docker logs app || true
+
+      - name: Stop app container
+        if: always()
+        run: docker rm -f app || true
+
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 11 · Pipeline Summary
+  # ─────────────────────────────────────────────────────────────
+  summary:
+    name: "📝 Pipeline Summary"
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - code-quality
+      - semgrep
+      - secret-scan
+      - dependency-scan
+      - sonarcloud
+      - semantic-version
+      - build
+      - trivy-scan
+      - grype-scan
+      - dast
+    steps:
+      - name: Resolve display values
+        id: display
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            echo "mode=🔒 PR Gate — checks only, no build" >> $GITHUB_OUTPUT
+          else
+            echo "mode=🚀 Production Build" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Write job summary
+        run: |
+          echo "## ${{ steps.display.outputs.mode }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Triggered by:** \`${{ github.event_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** \`${{ needs.semantic-version.outputs.new_tag || 'N/A — PR gate run' }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Security & Quality Checks" >> $GITHUB_STEP_SUMMARY
+          echo "| Stage | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔍 Code Quality (lintr) | ${{ needs.code-quality.result }}    |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔐 Semgrep SAST         | ${{ needs.semgrep.result }}         |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔑 Secret Scan          | ${{ needs.secret-scan.result }}     |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📋 Dependency Scan      | ${{ needs.dependency-scan.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📊 SonarCloud           | ${{ needs.sonarcloud.result }}      |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Build & Scan (push events only)" >> $GITHUB_STEP_SUMMARY
+          echo "| Stage | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 📦 Semantic Version  | ${{ needs.semantic-version.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🐳 Docker Build      | ${{ needs.build.result }}            |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔎 Trivy Scan        | ${{ needs.trivy-scan.result }}       |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔎 Grype Scan        | ${{ needs.grype-scan.result }}       |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🌐 OWASP ZAP DAST    | ${{ needs.dast.result }}             |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> 🐳 Images pushed to Docker Hub: hub.docker.com/r/echtdev/ocemscharts" >> $GITHUB_STEP_SUMMARY
+          echo "> 🔒 SARIF uploads disabled — enable GitHub Advanced Security (GHAS) to restore Security tab reporting." >> $GITHUB_STEP_SUMMARY
