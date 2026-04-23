@@ -142,8 +142,7 @@ function(sensor_id = "ENE03953", from_date = "2026-03-01", to_date = "2026-03-15
                   pollutant = vars, 
                   statistic = statistics,
                   lwd = 2,
-                  cols = "brewer1",
-                  xlab = "concentration", 
+                  ylab = "concentration", 
                   main = paste("A time variation chart for", sensor_id, "from", from_date, "to", to_date))
     
     dev.flush()
@@ -472,4 +471,9 @@ function(sensor_id = "ENE03953", from_date = "2026-03-01", to_date = "2026-03-20
 function() {
   cache$reset()
   list(message = "Cache cleared successfully")
+}
+
+#* @get /health
+function() {
+  list(status = "ok")
 }
